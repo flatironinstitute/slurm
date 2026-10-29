@@ -1602,6 +1602,15 @@ extern int job_mgr_load_job_state(buf_t *buffer,
 		job_ptr->node_cnt_wag = job_ptr->total_nodes;
 
 	/*
+	 * Drop a resize_time left set by a requeue on an unpatched controller,
+	 * which already pushed submit_time past it. A requeue still completing
+	 * has not, so batch_requeue_fini() is still the one to clear that.
+	 */
+	if (job_ptr->resize_time && job_ptr->details &&
+	    (job_ptr->details->submit_time > job_ptr->resize_time))
+		job_ptr->resize_time = 0;
+
+	/*
 	 * This needs to always to initialized to "true".  The select
 	 * plugin will deal with it every time it goes through the
 	 * logic if req_switch or wait4switch are set.
@@ -3540,6 +3549,9 @@ extern job_record_t *job_array_split(job_record_t *job_ptr, bool list_add)
 	job_ptr_pend->step_list = save_step_list;
 	job_ptr_pend->db_index = save_db_index;
 	job_ptr_pend->step_id = save_step_id;
+
+	/* No job start has been sent for the split-off task's new record. */
+	job_ptr->db_elig_infinite = false;
 
 	job_ptr_pend->prio_factors = save_prio_factors;
 	slurm_copy_priority_factors(job_ptr_pend->prio_factors,
@@ -7095,9 +7107,17 @@ extern int job_limits_check(job_record_t **job_pptr, bool check_min_time)
 	job_desc.alloc_node = job_ptr->alloc_node;
 	job_desc.min_cpus = detail_ptr->orig_min_cpus;
 	job_desc.min_nodes = detail_ptr->min_nodes;
-	/* _part_access_check looks for NO_VAL instead of 0 */
-	job_desc.max_nodes = detail_ptr->max_nodes ?
-		detail_ptr->max_nodes : NO_VAL;;
+	/*
+	 * _part_access_check looks for NO_VAL instead of 0. An implicit
+	 * max_nodes without --ntasks-per-node is a loose bound; don't let it
+	 * reject the job against MaxNodes (get_node_cnts() still clamps).
+	 */
+	if ((job_ptr->bit_flags & JOB_IMPLICIT_MAX_NODES) &&
+	    !detail_ptr->ntasks_per_node)
+		job_desc.max_nodes = NO_VAL;
+	else
+		job_desc.max_nodes =
+			detail_ptr->max_nodes ? detail_ptr->max_nodes : NO_VAL;
 	if (check_min_time && job_ptr->time_min)
 		job_desc.time_limit = job_ptr->time_min;
 	else
@@ -8679,6 +8699,21 @@ static int _unroll_min_max_node(job_record_t *job_ptr)
 	return SLURM_SUCCESS;
 }
 
+/*
+ * A job that gave a task count but no node count needs one node per
+ * ntasks_per_node tasks; without that directive assume one task per node.
+ */
+static uint32_t _implicit_max_nodes(job_details_t *detail_ptr)
+{
+	uint32_t max_nodes = detail_ptr->num_tasks;
+
+	if (detail_ptr->ntasks_per_node)
+		max_nodes = ROUNDUP(detail_ptr->num_tasks,
+				    detail_ptr->ntasks_per_node);
+
+	return MAX(max_nodes, detail_ptr->min_nodes);
+}
+
 /* _copy_job_desc_to_job_record - copy the job descriptor from the RPC
  *	structure into the actual slurmctld job record */
 static int _copy_job_desc_to_job_record(job_desc_msg_t *job_desc,
@@ -9026,7 +9061,7 @@ static int _copy_job_desc_to_job_record(job_desc_msg_t *job_desc,
 	} else if ((detail_ptr->max_nodes == 0) &&
 		   (detail_ptr->num_tasks != 0) &&
 		   (detail_ptr->num_tasks != NO_VAL)) {
-		detail_ptr->max_nodes = detail_ptr->num_tasks;
+		detail_ptr->max_nodes = _implicit_max_nodes(detail_ptr);
 		job_ptr->bit_flags |= JOB_IMPLICIT_MAX_NODES;
 	}
 
@@ -9200,7 +9235,8 @@ static bool _valid_pn_min_mem(job_desc_msg_t *job_desc_msg,
 					MAX(min_cpus, job_desc_msg->max_cpus);
 			}
 			cpus_per_node = MAX(cpus_per_node, min_cpus);
-			if (job_desc_msg->ntasks_per_node != NO_VAL16) {
+			if (job_desc_msg->ntasks_per_node &&
+			    (job_desc_msg->ntasks_per_node != NO_VAL16)) {
 				job_desc_msg->cpus_per_task =
 					ROUNDUP(job_desc_msg->pn_min_cpus,
 						job_desc_msg->ntasks_per_node);
@@ -12405,8 +12441,10 @@ static bool _valid_license_job_expansion(job_record_t *job_ptr1,
 	    xstrchr(job_ptr2->licenses, '|'))
 		return false;
 
-	if (list_find_first_ro(job_ptr1->license_list, _find_hres, NULL) ||
-	    list_find_first_ro(job_ptr2->license_list, _find_hres, NULL))
+	if ((job_ptr1->license_list &&
+	     list_find_first_ro(job_ptr1->license_list, _find_hres, NULL)) ||
+	    (job_ptr2->license_list &&
+	     list_find_first_ro(job_ptr2->license_list, _find_hres, NULL)))
 		return false;
 
 	return true;
@@ -12617,7 +12655,8 @@ static int _update_job(job_record_t *job_ptr, job_desc_msg_t *job_desc,
 	bool is_coord_oldacc = false, is_coord_newacc = false;
 	uint32_t save_min_nodes = 0, save_max_nodes = 0;
 	uint32_t save_min_cpus = 0, save_max_cpus = 0;
-	job_details_t *detail_ptr;
+	bool save_implicit_max_nodes = false;
+	job_details_t *detail_ptr = NULL;
 	part_record_t *new_part_ptr = NULL, *use_part_ptr = NULL;
 	bitstr_t *exc_bitmap = NULL, *new_req_bitmap = NULL;
 	bitstr_t *orig_job_node_bitmap = NULL;
@@ -13440,10 +13479,19 @@ static int _update_job(job_record_t *job_ptr, job_desc_msg_t *job_desc,
 		job_desc->tres_req_cnt[TRES_ARRAY_MEM] = mem_req;
 
 	if (gres_update) {
-		gres_stepmgr_set_job_tres_cnt(
-			gres_list,
-			job_desc->tres_req_cnt[TRES_ARRAY_NODE],
-			job_desc->tres_req_cnt, false);
+		/*
+		 * Recompute the requested GRES TRES counts. When the update
+		 * left no GRES, gres_stepmgr_set_job_tres_cnt() would skip the
+		 * NULL list and leave stale counts behind, so zero the GRES
+		 * counts explicitly instead.
+		 */
+		if (gres_list)
+			gres_stepmgr_set_job_tres_cnt(
+				gres_list,
+				job_desc->tres_req_cnt[TRES_ARRAY_NODE],
+				job_desc->tres_req_cnt, false);
+		else
+			gres_clear_tres_cnt(job_desc->tres_req_cnt, false);
 	}
 
 	/* Check if we are clearing licenses */
@@ -13881,6 +13929,8 @@ static int _update_job(job_record_t *job_ptr, job_desc_msg_t *job_desc,
 			error_code = ESLURM_JOB_NOT_PENDING;
 		else {
 			save_max_nodes = detail_ptr->max_nodes;
+			save_implicit_max_nodes =
+				(job_ptr->bit_flags & JOB_IMPLICIT_MAX_NODES);
 			detail_ptr->max_nodes = job_desc->max_nodes;
 			job_ptr->bit_flags &= ~JOB_IMPLICIT_MAX_NODES;
 		}
@@ -13891,6 +13941,9 @@ static int _update_job(job_record_t *job_ptr, job_desc_msg_t *job_desc,
 		     detail_ptr->max_nodes, detail_ptr->min_nodes,
 		     job_ptr);
 		error_code = ESLURM_INVALID_NODE_COUNT;
+	}
+	if (error_code != SLURM_SUCCESS) {
+		/* Undo the node counts so a failed update applies nothing */
 		if (save_min_nodes) {
 			detail_ptr->min_nodes = save_min_nodes;
 			save_min_nodes = 0;
@@ -13898,10 +13951,11 @@ static int _update_job(job_record_t *job_ptr, job_desc_msg_t *job_desc,
 		if (save_max_nodes) {
 			detail_ptr->max_nodes = save_max_nodes;
 			save_max_nodes = 0;
+			if (save_implicit_max_nodes)
+				job_ptr->bit_flags |= JOB_IMPLICIT_MAX_NODES;
 		}
-	}
-	if (error_code != SLURM_SUCCESS)
 		goto fini;
+	}
 
 	if (save_min_nodes && (save_min_nodes!= detail_ptr->min_nodes)) {
 		info("%s: setting min_nodes from %u to %u for %pJ", __func__,
@@ -13974,19 +14028,6 @@ static int _update_job(job_record_t *job_ptr, job_desc_msg_t *job_desc,
 			 */
 			if (job_desc->bitflags & JOB_NTASKS_SET)
 				job_ptr->bit_flags |= JOB_NTASKS_SET;
-
-			if ((job_ptr->bit_flags & JOB_IMPLICIT_MAX_NODES) &&
-			    (detail_ptr->max_nodes != detail_ptr->num_tasks)) {
-				info("%s: setting max_nodes from %u to %u for %pJ",
-				     __func__, detail_ptr->max_nodes,
-				     detail_ptr->num_tasks, job_ptr);
-				detail_ptr->max_nodes = detail_ptr->num_tasks;
-				job_ptr->limit_set.tres[TRES_ARRAY_NODE] =
-					acct_policy_limit_set
-						.tres[TRES_ARRAY_NODE];
-				update_accounting = true;
-				FREE_NULL_BITMAP(detail_ptr->job_size_bitmap);
-			}
 
 			info("%s: setting num_tasks to %u for %pJ",
 			     __func__, job_desc->num_tasks, job_ptr);
@@ -14631,7 +14672,19 @@ static int _update_job(job_record_t *job_ptr, job_desc_msg_t *job_desc,
 		job_ptr->gres_list_req = gres_list;
 
 		gres_list = NULL;
+	} else if (gres_update) {
+		/*
+		 * The update removed all GRES; drop the now-stale requested
+		 * GRES list so the job no longer requests it.
+		 */
+		FREE_NULL_LIST(job_ptr->gres_list_req);
 	}
+	/*
+	 * TODO: Revisit gres_list_req_accum lifetime. Partition default updates
+	 * and multi-partition evaluation can also make this cache stale.
+	 */
+	if (gres_update)
+		FREE_NULL_LIST(job_ptr->gres_list_req_accum);
 
 	if (job_desc->name) {
 		if (IS_JOB_FINISHED(job_ptr)) {
@@ -15394,6 +15447,28 @@ fini:
 	FREE_NULL_LIST(part_ptr_list);
 	FREE_NULL_LIST(new_qos_list);
 	FREE_NULL_LIST(new_resv_list);
+
+	/*
+	 * num_tasks and ntasks_per_node are applied at several points above,
+	 * and an error can return after num_tasks was already applied, so the
+	 * bound is derived here where every path converges.
+	 */
+	if (detail_ptr && IS_JOB_PENDING(job_ptr) &&
+	    (job_ptr->bit_flags & JOB_IMPLICIT_MAX_NODES) &&
+	    detail_ptr->num_tasks && (detail_ptr->num_tasks != NO_VAL)) {
+		uint32_t new_max_nodes = _implicit_max_nodes(detail_ptr);
+
+		if (detail_ptr->max_nodes != new_max_nodes) {
+			info("%s: setting max_nodes from %u to %u for %pJ",
+			     __func__, detail_ptr->max_nodes, new_max_nodes,
+			     job_ptr);
+			detail_ptr->max_nodes = new_max_nodes;
+			job_ptr->limit_set.tres[TRES_ARRAY_NODE] =
+				acct_policy_limit_set.tres[TRES_ARRAY_NODE];
+			update_accounting = true;
+			FREE_NULL_BITMAP(detail_ptr->job_size_bitmap);
+		}
+	}
 
 	if ((error_code == SLURM_SUCCESS) && tres_req_cnt_set) {
 		for (tres_pos = 0; tres_pos < slurmctld_tres_cnt; tres_pos++) {
@@ -16869,6 +16944,12 @@ void batch_requeue_fini(job_record_t *job_ptr)
 	job_ptr->total_cpus = 0;
 	job_ptr->pre_sus_time = 0;
 	job_ptr->preempt_time = 0;
+	/*
+	 * GraceTime has already ended (or never applied to this run). Do not
+	 * leave GRACE_PREEMPT set or a later normal completion can be forced
+	 * to requeue as if still in GraceTime.
+	 */
+	job_ptr->bit_flags &= (~GRACE_PREEMPT);
 	job_ptr->suspend_time = 0;
 	job_ptr->tot_sus_time = 0;
 	job_ptr->next_step_id = 0;
@@ -16904,6 +16985,8 @@ void batch_requeue_fini(job_record_t *job_ptr)
 
 	if (job_ptr->details) {
 		time_t now = time(NULL);
+		time_t last_key = MAX(job_ptr->details->submit_time,
+				      job_ptr->resize_time);
 		/* The time stamp on the new batch launch credential must be
 		 * larger than the time stamp on the revoke request. Also the
 		 * I/O must be all cleared out, the named socket purged and
@@ -16930,10 +17013,9 @@ void batch_requeue_fini(job_record_t *job_ptr)
 		}
 
 		/* Since this could happen on a launch we need to make sure the
-		 * submit isn't the same as the last submit so put now + 1 so
-		 * we get different records in the database */
-		if (now == job_ptr->details->submit_time)
-			now++;
+		 * submit is past both the last submit and the resize record's
+		 * key so we get different records in the database. */
+		now = MAX(now, last_key + 1);
 		job_ptr->details->submit_time = now;
 
 		/* clear the accrue flag */
@@ -16993,6 +17075,9 @@ void batch_requeue_fini(job_record_t *job_ptr)
 	_remove_job_hash(job_ptr, JOB_HASH_SLUID);
 	job_record_set_sluid(job_ptr, true);
 	_add_job_hash_sluid(job_ptr);
+
+	/* Cleared here so the submit_time above could be pushed past it. */
+	job_ptr->resize_time = 0;
 	jobacct_storage_g_job_start(acct_db_conn, job_ptr);
 
 	/* Submit new sibling jobs for fed jobs */
@@ -17284,8 +17369,16 @@ extern bool job_independent(job_record_t *job_ptr)
 		/*
 		 * Send begin time to the database if it is already there, or it
 		 * won't get there until the job starts.
+		 *
+		 * Skip this if the reason is still WAIT_ARRAY_TASK_LIMIT and
+		 * the last update already stored an INFINITE eligible time for
+		 * it, as the update would not change the record. Requeued
+		 * array tasks otherwise send one update per task each time the
+		 * array's task limit opens.
 		 */
-		if (IS_JOB_IN_DB(job_ptr))
+		if (IS_JOB_IN_DB(job_ptr) &&
+		    !((job_ptr->state_reason == WAIT_ARRAY_TASK_LIMIT) &&
+		      job_ptr->db_elig_infinite))
 			jobacct_storage_g_job_start(acct_db_conn, job_ptr);
 	} else if (job_ptr->state_reason == WAIT_TIME) {
 		job_ptr->state_reason = WAIT_NO_REASON;
