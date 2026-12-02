@@ -1482,8 +1482,8 @@ options are mutually exclusive. If \fB\-\-mem\fR, \fB\-\-mem\-per\-cpu\fR or
 \fB\-\-mem\-per\-gpu\fR are specified as command line arguments, then they will
 take precedence over the environment.
 
-\fBNOTE\fR: A memory size specification of zero is treated as a special case and
-grants the job access to all of the memory on each node.
+\fBNOTE\fR: A memory size specification of zero (\fB\-\-mem=0\fR) is a special
+case that grants the job access to all of the memory on each node.
 
 \fBNOTE\fR: The memory used by each slurmstepd process is included in the job's
 total memory usage. It typically consumes between 20MiB and 200MiB, though this
@@ -1609,6 +1609,7 @@ verbosely report binding before task runs
 \fB\-\-mem\-per\-cpu\fR=<\fIsize\fR>[\fIunits\fR]
 Minimum memory required per usable allocated CPU.
 Default units are mebibytes.
+Different units can be specified using the suffix [K|M|G|T].
 The default value is \fBDefMemPerCPU\fR and the maximum value is
 \fBMaxMemPerCPU\fR (see exception below). If configured, both parameters can be
 seen using the \fBscontrol show config\fR command.
@@ -1627,6 +1628,9 @@ of \fB\-\-mem\-per\-cpu\fR should be adjusted accordingly.
 Also see \fB\-\-mem\fR and \fB\-\-mem\-per\-gpu\fR.
 The \fB\-\-mem\fR, \fB\-\-mem\-per\-cpu\fR and \fB\-\-mem\-per\-gpu\fR
 options are mutually exclusive.
+
+\fBNOTE\fR: A memory size specification of zero (\fB\-\-mem\-per\-cpu=0\fR) is
+a special case that grants the job access to all of the memory on each node.
 
 \fBNOTE\fR: If the final amount of memory requested by a job
 can't be satisfied by any of the nodes configured in the
@@ -2341,9 +2345,9 @@ This will only happen if expedited requeues are allowed globally with the
 .TP
 \fB\-\-reservation\fR=<\fIreservation_names\fR>
 Allocate resources for the job from the named reservation. If the job can use
-more than one reservation, specify their names in a comma separate list and the
-one offering earliest initiation. Each reservation will be considered in the
-order it was requested.
+more than one reservation, specify their names in a comma-separated list and the
+job will start in the reservation offering the earliest initiation. The order
+in which the reservations are listed is not significant.
 All reservations will be listed in scontrol/squeue through the life of the job.
 In accounting the first reservation will be seen and after the job starts the
 reservation used will replace it.

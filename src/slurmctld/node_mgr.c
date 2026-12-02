@@ -571,9 +571,18 @@ extern int load_all_node_state ( bool state_only )
 				if (node_state & NODE_STATE_REBOOT_ISSUED)
 					node_ptr->node_state |=
 						NODE_STATE_REBOOT_ISSUED;
+				/*
+				 * A powering up node has not responded since
+				 * its boot was requested. Restore NO_RESPOND
+				 * with POWERING_UP, because ping_nodes() skips
+				 * the node and ResumeTimeout only downs it
+				 * while NO_RESPOND is set. Without the flag a
+				 * node that never boots stays POWERING_UP.
+				 */
 				if (node_state & NODE_STATE_POWERING_UP) {
 					node_ptr->node_state |=
-						NODE_STATE_POWERING_UP;
+						(NODE_STATE_POWERING_UP |
+						 NODE_STATE_NO_RESPOND);
 				}
 			}
 
@@ -1624,13 +1633,18 @@ static void _require_node_reg(node_record_t *node_ptr)
 	if (IS_NODE_EXTERNAL(node_ptr))
 		return;
 	/*
-	 * A powered down node is skipped by ping_nodes(), so there is nothing
-	 * to require of it and nothing to ping. A NO_RESPOND flag set here
-	 * would never be cleared, refreshing last_response would record a
-	 * response that was never received, and ping_nodes_now would schedule
-	 * a ping cycle that skips this very node.
+	 * A powered down or powering up node is skipped by ping_nodes(), so
+	 * there is nothing to require of it and nothing to ping. On a powered
+	 * down node a NO_RESPOND flag set here would never be cleared. A
+	 * powering up node already has NO_RESPOND, which its registration or
+	 * ResumeTimeout clears. For either, refreshing last_response would
+	 * record a response that was never received, and on a powering up node
+	 * would make the registration's boot test fail and drop the
+	 * slurmd-supplied instance fields. ping_nodes_now would schedule a ping
+	 * cycle that skips this very node.
 	 */
-	if (IS_NODE_POWERED_DOWN(node_ptr) || IS_NODE_POWERING_DOWN(node_ptr))
+	if (IS_NODE_POWERED_DOWN(node_ptr) || IS_NODE_POWERING_DOWN(node_ptr) ||
+	    IS_NODE_POWERING_UP(node_ptr))
 		return;
 	node_ptr->node_state |= NODE_STATE_NO_RESPOND;
 	node_ptr->last_response = time(NULL);
@@ -3351,6 +3365,8 @@ extern int validate_node_specs(slurm_msg_t *slurm_msg, bool *newly_up)
 	time_t now = time(NULL);
 	bool orig_node_avail;
 	bool was_invalid_reg, was_powering_up = false, was_powered_down = false;
+	bool slurmd_restarted;
+	time_t orig_last_response = 0;
 	static int node_features_cnt = -1;
 	int sockets1, sockets2;	/* total sockets on node */
 	int cores1, cores2;	/* total cores on node */
@@ -3636,6 +3652,11 @@ extern int validate_node_specs(slurm_msg_t *slurm_msg, bool *newly_up)
 		last_node_update = now;
 	}
 
+	orig_last_response = node_ptr->last_response;
+	slurmd_restarted =
+		(node_ptr->slurmd_start_time != reg_msg->slurmd_start_time);
+	node_ptr->slurmd_start_time = reg_msg->slurmd_start_time;
+
 	if (IS_NODE_NO_RESPOND(node_ptr) ||
 	    IS_NODE_POWERING_UP(node_ptr) ||
 	    IS_NODE_POWERING_DOWN(node_ptr) ||
@@ -3688,18 +3709,19 @@ extern int validate_node_specs(slurm_msg_t *slurm_msg, bool *newly_up)
 	}
 
 	/*
-	 * Apply slurmd-supplied fields (extra, instance_id, instance_type,
-	 * topology) when slurmd's reported boot_time is later than the
-	 * last time we successfully heard from the node. This fires on the
-	 * first registration (last_response == 0) and on an actual node
-	 * reboot (the same condition the reboot-detection branch below
-	 * uses to mark the node "unexpectedly rebooted"). Steady-state
-	 * pings and slurmd restarts without an actual reboot have
-	 * boot_time < last_response and are skipped, so admin overrides
-	 * via scontrol update node ... are not clobbered. last_response is
-	 * state-saved, so the gate also survives slurmctld restart.
+	 * Apply the slurmd-supplied extra, instance_id, instance_type and
+	 * topology only when the node booted since it last responded and
+	 * slurmd restarted since its last registration. That is true on the
+	 * first registration and after a real reboot or power up. A slurmd
+	 * restart does not boot the node, and a rebootless feature change does
+	 * not restart slurmd, so values set with scontrol update stay.
+	 * last_response is state-saved, so this also holds across a slurmctld
+	 * restart. Compare against last_response from before this
+	 * registration, because it is set to now above for a node leaving
+	 * power save. Compare slurmd start times only with each other, because
+	 * they come from the node's clock.
 	 */
-	if (node_ptr->boot_time > node_ptr->last_response) {
+	if ((node_ptr->boot_time > orig_last_response) && slurmd_restarted) {
 		bool update_db = false;
 
 		if (reg_msg->extra) {
@@ -4450,9 +4472,18 @@ extern void make_node_alloc(node_record_t *node_ptr, job_record_t *job_ptr)
 
 	node_flags = node_ptr->node_state & NODE_STATE_FLAGS;
 	node_ptr->node_state = NODE_STATE_ALLOCATED | node_flags;
-	xfree(node_ptr->reason);
-	node_ptr->reason_time = 0;
-	node_ptr->reason_uid = NO_VAL;
+	/*
+	 * Only drop the reason when the node has no pending drain/fail/reboot:
+	 * those flags still own the reason, and a new allocation on a
+	 * shared node does not mean the node "returned to service."
+	 */
+	if (!(node_flags &
+	      (NODE_STATE_DRAIN | NODE_STATE_FAIL |
+	       NODE_STATE_REBOOT_REQUESTED | NODE_STATE_REBOOT_ISSUED))) {
+		xfree(node_ptr->reason);
+		node_ptr->reason_time = 0;
+		node_ptr->reason_uid = NO_VAL;
+	}
 
 	if (job_ptr && job_ptr->part_ptr &&
 	    (job_ptr->part_ptr->flags & PART_FLAG_PDOI)) {
@@ -4485,7 +4516,8 @@ extern void node_mgr_make_node_blocked(job_record_t *job_ptr, bool set)
 	if (!IS_JOB_WHOLE_TOPO(job_ptr))
 		return;
 
-	if (!job_ptr->job_resrcs || !job_ptr->job_resrcs->node_bitmap)
+	if (!job_ptr->job_resrcs || !job_ptr->job_resrcs->node_bitmap ||
+	    !job_ptr->part_ptr)
 		return;
 
 	tmp_bitmap = bit_copy(job_ptr->job_resrcs->node_bitmap);

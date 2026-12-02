@@ -2743,12 +2743,13 @@ static int _foreach_kill_hetjob_step(void *x, void *arg)
 }
 
 static int _check_access_job_ptr(job_record_t *job_ptr, char *signal_str,
-				 uid_t uid)
+				 uid_t uid, bool allow_owner)
 {
 	if (!job_ptr)
 		return ESLURM_INVALID_JOB_ID;
 
-	if ((job_ptr->user_id != uid) && !validate_operator(uid) &&
+	if ((!allow_owner || (job_ptr->user_id != uid)) &&
+	    !validate_operator(uid) &&
 	    !assoc_mgr_is_user_acct_coord(acct_db_conn, uid, job_ptr->account,
 					  false)) {
 		error("Security violation, %s RPC for %pJ from uid %u",
@@ -2787,8 +2788,8 @@ extern int kill_job_step(job_step_kill_msg_t *job_step_kill_msg, uint32_t uid)
 		goto endit;
 	}
 
-	if ((error_code = _check_access_job_ptr(job_ptr, "JOB_CANCEL", uid)) !=
-	    SLURM_SUCCESS)
+	if ((error_code = _check_access_job_ptr(job_ptr, "JOB_CANCEL", uid,
+						true)) != SLURM_SUCCESS)
 		goto endit;
 
 	if (job_ptr->het_job_list &&
@@ -5686,7 +5687,7 @@ extern int job_str_signal(char *job_id_str, uint16_t signal, uint16_t flags,
 		job_ptr = find_sluid(sluid);
 
 		if ((rc = _check_access_job_ptr(job_ptr, "REQUEST_KILL_JOB",
-						uid)) != SLURM_SUCCESS)
+						uid, true)) != SLURM_SUCCESS)
 			return rc;
 
 		last_job_update = now;
@@ -5721,7 +5722,7 @@ extern int job_str_signal(char *job_id_str, uint16_t signal, uint16_t flags,
 		job_ptr = find_het_job_record(job_id, (uint32_t) long_id);
 
 		if ((rc = _check_access_job_ptr(job_ptr, "REQUEST_KILL_JOB",
-						uid)) != SLURM_SUCCESS)
+						uid, true)) != SLURM_SUCCESS)
 			return rc;
 
 		if (!job_ptr->het_job_id)
@@ -5772,7 +5773,7 @@ extern int job_str_signal(char *job_id_str, uint16_t signal, uint16_t flags,
 
 		if (job_ptr &&
 		    (rc = _check_access_job_ptr(job_ptr, "REQUEST_KILL_JOB",
-						uid)) != SLURM_SUCCESS)
+						uid, true)) != SLURM_SUCCESS)
 			return rc;
 
 		if (job_ptr && job_ptr->het_job_list) {   /* Hetjob leader */
@@ -5871,7 +5872,7 @@ extern int job_str_signal(char *job_id_str, uint16_t signal, uint16_t flags,
 		goto endit;
 	}
 
-	if ((rc = _check_access_job_ptr(job_ptr, "JOB_CANCEL", uid)) !=
+	if ((rc = _check_access_job_ptr(job_ptr, "JOB_CANCEL", uid, true)) !=
 	    SLURM_SUCCESS)
 		goto endit;
 
@@ -12310,28 +12311,30 @@ static void _release_job(job_record_t *job_ptr, uid_t uid)
  * and if not possible using the job_ptr ones.
  * IN job_desc: The new job description to use for getting the assoc_ptr.
  * IN job_ptr: The original job_ptr to use when parameters are not in job_desc.
- * RET assoc_rec, the new association combining the most updated information
+ * OUT assoc_pptr: The new association combining the most updated information
  * from job_desc.
+ * RET SLURM_SUCCESS on success, else an error code.
  */
-static slurmdb_assoc_rec_t *_retrieve_new_assoc(job_desc_msg_t *job_desc,
-						job_record_t *job_ptr)
+static int _retrieve_new_assoc(job_desc_msg_t *job_desc, job_record_t *job_ptr,
+			       slurmdb_assoc_rec_t **assoc_pptr)
 {
-	slurmdb_assoc_rec_t assoc_rec, *assoc_ptr = NULL;
+	slurmdb_assoc_rec_t assoc_rec;
 
 	memset(&assoc_rec, 0, sizeof(assoc_rec));
+
+	xassert(assoc_pptr);
+
+	*assoc_pptr = NULL;
 
 	if (job_desc->partition) {
 		part_record_t *part_ptr = NULL;
 		int error_code =
 			_get_job_parts(job_desc, &part_ptr, NULL, NULL);
 		/* We don't need this we only care about part_ptr */
-		if (error_code != SLURM_SUCCESS) {
-			errno = error_code;
-			return NULL;
-		} else if (!(part_ptr->state_up & PARTITION_SUBMIT)) {
-			errno = ESLURM_PARTITION_NOT_AVAIL;
-			return NULL;
-		}
+		if (error_code != SLURM_SUCCESS)
+			return error_code;
+		else if (!(part_ptr->state_up & PARTITION_SUBMIT))
+			return ESLURM_PARTITION_NOT_AVAIL;
 
 		assoc_rec.partition = part_ptr->name;
 	} else if (job_ptr->part_ptr)
@@ -12345,14 +12348,11 @@ static slurmdb_assoc_rec_t *_retrieve_new_assoc(job_desc_msg_t *job_desc,
 	assoc_rec.uid = job_ptr->user_id;
 
 	if (assoc_mgr_fill_in_assoc(acct_db_conn, &assoc_rec,
-				    accounting_enforce,
-				    &assoc_ptr, false)) {
+				    accounting_enforce, assoc_pptr, false)) {
 		info("%s: invalid account %s for %pJ",
 		     __func__, assoc_rec.acct, job_ptr);
-		errno = ESLURM_INVALID_ACCOUNT;
-		return NULL;
-	} else if (slurm_with_slurmdbd() &&
-		   !assoc_ptr &&
+		return ESLURM_INVALID_ACCOUNT;
+	} else if (slurm_with_slurmdbd() && !*assoc_pptr &&
 		   !(accounting_enforce & ACCOUNTING_ENFORCE_ASSOCS) &&
 		   assoc_rec.acct) {
 		/* if not enforcing associations we want to look for
@@ -12361,11 +12361,11 @@ static slurmdb_assoc_rec_t *_retrieve_new_assoc(job_desc_msg_t *job_desc,
 		 */
 		assoc_rec.acct = NULL;
 		(void) assoc_mgr_fill_in_assoc(acct_db_conn, &assoc_rec,
-					       accounting_enforce,
-					       &assoc_ptr, false);
+					       accounting_enforce, assoc_pptr,
+					       false);
 	}
 
-	return assoc_ptr;
+	return SLURM_SUCCESS;
 }
 
 /* Allocate nodes to new job. Old job info will be cleared at epilog complete */
@@ -12928,21 +12928,15 @@ static int _update_job(job_record_t *job_ptr, job_desc_msg_t *job_desc,
 		if (!IS_JOB_PENDING(job_ptr))
 			error_code = ESLURM_JOB_NOT_PENDING;
 		else {
-			new_assoc_ptr = _retrieve_new_assoc(job_desc, job_ptr);
+			error_code = _retrieve_new_assoc(job_desc, job_ptr,
+							 &new_assoc_ptr);
 
-			if (!new_assoc_ptr)
-				error_code = errno;
-			else if (new_assoc_ptr == job_ptr->assoc_ptr) {
+			if (new_assoc_ptr &&
+			    (new_assoc_ptr == job_ptr->assoc_ptr)) {
 				new_assoc_ptr = NULL;
 				sched_debug("%s: new association identical to old association %u",
 					    __func__, job_ptr->job_id);
 			}
-
-			/*
-			 * Clear errno that may have been set by
-			 * _retrieve_new_assoc.
-			 */
-			errno = 0;
 		}
 
 		if (error_code != SLURM_SUCCESS)
@@ -13717,6 +13711,13 @@ static int _update_job(job_record_t *job_ptr, job_desc_msg_t *job_desc,
 		job_ptr->qos_list = new_qos_list;
 		new_qos_list = NULL;
 		xfree(detail_ptr->qos_req);
+		/*
+		 * The QOS list (and so the priority_array size) may
+		 * have changed. Free the array so the priority
+		 * plugin rebuilds it at the new size.
+		 */
+		if (job_ptr->prio_mult)
+			xfree(job_ptr->prio_mult->priority_array);
 		/*
 		 * Assign the name of the new QoS directly if the user
 		 * provided an empty string
@@ -15852,6 +15853,7 @@ reply:
 }
 
 extern kill_job_msg_t *create_kill_job_msg(job_record_t *job_ptr,
+					   const char *nodes,
 					   uint16_t protocol_version)
 {
 	slurm_cred_arg_t cred_arg;
@@ -15875,6 +15877,7 @@ extern kill_job_msg_t *create_kill_job_msg(job_record_t *job_ptr,
 	msg->job_state = job_ptr->job_state;
 	msg->job_uid = job_ptr->user_id;
 	msg->job_gid = job_ptr->group_id;
+	msg->nodes = xstrdup(nodes);
 	msg->start_time = job_ptr->start_time;
 	msg->step_id = STEP_ID_FROM_JOB_RECORD(job_ptr);
 	msg->spank_job_env = xduparray(job_ptr->spank_job_env_size,
@@ -15919,8 +15922,8 @@ static void _send_job_kill(job_record_t *job_ptr)
 		return;
 	}
 
-	kill_job = create_kill_job_msg(job_ptr, agent_args->protocol_version);
-	kill_job->nodes = xstrdup(job_ptr->nodes);
+	kill_job = create_kill_job_msg(job_ptr, job_ptr->nodes,
+				       agent_args->protocol_version);
 
 	agent_args->msg_args = kill_job;
 	set_agent_arg_r_uid(agent_args, SLURM_AUTH_UID_ANY);
@@ -16055,7 +16058,6 @@ extern void validate_jobs_on_node(slurm_msg_t *slurm_msg)
 	if (reg_msg->up_time <= now) {
 		node_ptr->up_time = reg_msg->up_time;
 		node_ptr->boot_time = now - reg_msg->up_time;
-		node_ptr->slurmd_start_time = reg_msg->slurmd_start_time;
 	} else {
 		error("Node up_time is invalid: %u>%u", reg_msg->up_time,
 		      (uint32_t) now);
@@ -16348,6 +16350,7 @@ static void _abort_job_on_node(slurm_step_id_t *step_id, job_record_t *job_ptr,
 {
 	agent_arg_t *agent_info;
 	kill_job_msg_t *kill_req;
+	const char *nodes = NULL;
 
 	agent_info = xmalloc(sizeof(agent_arg_t));
 	agent_info->node_count	= 1;
@@ -16361,17 +16364,22 @@ static void _abort_job_on_node(slurm_step_id_t *step_id, job_record_t *job_ptr,
 	else
 		debug("Aborting %pI on node %s", step_id, node_name);
 
+	/* Use the node's name if the job is unknown or no longer holds it. */
+	if (job_ptr && (nodelist_find(job_ptr->nodes, node_name) >= 0))
+		nodes = job_ptr->nodes;
+	else
+		nodes = node_name;
+
 	if (job_ptr) {  /* NULL if unknown */
-		kill_req = create_kill_job_msg(job_ptr,
+		kill_req = create_kill_job_msg(job_ptr, nodes,
 					       agent_info->protocol_version);
 	} else {
 		kill_req = xmalloc(sizeof(*kill_req));
 		kill_req->step_id = *step_id;
 		kill_req->time = time(NULL);
+		kill_req->nodes = xstrdup(nodes);
 		/* kill_req->start_time = 0;  Default value */
 	}
-
-	kill_req->nodes = xstrdup(node_name);
 
 	agent_info->msg_type	= REQUEST_ABORT_JOB;
 	agent_info->msg_args	= kill_req;
@@ -16389,7 +16397,7 @@ static void _abort_job_on_node(slurm_step_id_t *step_id, job_record_t *job_ptr,
  *	these jobs and use this function to kill them - one
  *	agent request per node as they register.
  * IN job_ptr - pointer to terminating job
- * IN node_name - name of the node on which the job resides
+ * IN node_bitmap - nodes on which the job is to be aborted
  */
 extern void abort_job_on_nodes(job_record_t *job_ptr,
 			       bitstr_t *node_bitmap)
@@ -16400,11 +16408,20 @@ extern void abort_job_on_nodes(job_record_t *job_ptr,
 	agent_arg_t *agent_info;
 	kill_job_msg_t *kill_req;
 	uint16_t protocol_version;
+	bool send_allocation = false;
 
+	xassert(job_ptr);
 	xassert(node_bitmap);
+
+	/* Use the full allocation only if the job holds every target node. */
+	send_allocation = (job_ptr->nodes && job_ptr->node_bitmap &&
+			   bit_super_set(node_bitmap, job_ptr->node_bitmap));
+
 	/* Send a separate message for nodes at different protocol_versions */
 	full_node_bitmap = bit_copy(node_bitmap);
 	while ((node_ptr = next_node_bitmap(full_node_bitmap, &zero))) {
+		char *kill_node_str = NULL;
+
 		protocol_version = node_ptr->protocol_version;
 		tmp_node_bitmap = bit_alloc(bit_size(node_bitmap));
 		for (int i = 0;
@@ -16414,19 +16431,24 @@ extern void abort_job_on_nodes(job_record_t *job_ptr,
 			bit_clear(full_node_bitmap, i);
 			bit_set(tmp_node_bitmap, i);
 		}
-		kill_req = create_kill_job_msg(job_ptr, protocol_version);
-		kill_req->nodes = bitmap2node_name_sortable(tmp_node_bitmap,
-							    false);
+		kill_node_str =
+			bitmap2node_name_sortable(tmp_node_bitmap, false);
+		kill_req =
+			create_kill_job_msg(job_ptr,
+					    send_allocation ? job_ptr->nodes :
+							      kill_node_str,
+					    protocol_version);
 		agent_info = xmalloc(sizeof(agent_arg_t));
 		agent_info->node_count	= bit_set_count(tmp_node_bitmap);
 		agent_info->retry	= 1;
-		agent_info->hostlist	= hostlist_create(kill_req->nodes);
-		debug("Aborting %pJ on nodes %s", job_ptr, kill_req->nodes);
+		agent_info->hostlist = hostlist_create(kill_node_str);
+		debug("Aborting %pJ on nodes %s", job_ptr, kill_node_str);
 		agent_info->msg_type	= REQUEST_ABORT_JOB;
 		agent_info->msg_args	= kill_req;
 		agent_info->protocol_version = protocol_version;
 		set_agent_arg_r_uid(agent_info, SLURM_AUTH_UID_ANY);
 		agent_queue_request(agent_info);
+		xfree(kill_node_str);
 		FREE_NULL_BITMAP(tmp_node_bitmap);
 	}
 	FREE_NULL_BITMAP(full_node_bitmap);
@@ -16434,7 +16456,7 @@ extern void abort_job_on_nodes(job_record_t *job_ptr,
 
 /*
  * kill_job_on_node - Kill the specific job on a specific node.
- * IN job_ptr - pointer to terminating job (NULL if unknown, e.g. orphaned)
+ * IN job_ptr - pointer to terminating job
  * IN node_ptr - pointer to the node on which the job resides
  */
 extern void kill_job_on_node(job_record_t *job_ptr,
@@ -16442,6 +16464,9 @@ extern void kill_job_on_node(job_record_t *job_ptr,
 {
 	agent_arg_t *agent_info;
 	kill_job_msg_t *kill_req;
+	const char *nodes = NULL;
+
+	xassert(job_ptr);
 
 	agent_info = xmalloc(sizeof(agent_arg_t));
 	agent_info->node_count	= 1;
@@ -16450,8 +16475,13 @@ extern void kill_job_on_node(job_record_t *job_ptr,
 	agent_info->hostlist	= hostlist_create(node_ptr->name);
 	debug("Killing %pJ on node %s", job_ptr, node_ptr->name);
 
-	kill_req = create_kill_job_msg(job_ptr, agent_info->protocol_version);
-	kill_req->nodes	= xstrdup(node_ptr->name);
+	/* Use the node's name if the job no longer holds it. */
+	if (nodelist_find(job_ptr->nodes, node_ptr->name) >= 0)
+		nodes = job_ptr->nodes;
+	else
+		nodes = node_ptr->name;
+	kill_req = create_kill_job_msg(job_ptr, nodes,
+				       agent_info->protocol_version);
 
 	agent_info->msg_type	= REQUEST_TERMINATE_JOB;
 	agent_info->msg_args	= kill_req;
@@ -17838,8 +17868,8 @@ extern int job_suspend(slurm_msg_t *msg, suspend_msg_t *sus_ptr, uid_t uid,
 
 	/* find the job and validate access */
 	job_ptr = find_job(&sus_ptr->step_id);
-	if ((rc = _check_access_job_ptr(job_ptr, "REQUEST_SUSPEND", uid)) !=
-	    SLURM_SUCCESS)
+	if ((rc = _check_access_job_ptr(job_ptr, "REQUEST_SUSPEND", uid,
+					false)) != SLURM_SUCCESS)
 		goto reply;
 
 	rc = _job_suspend(job_ptr, sus_ptr->op, indf_susp);
@@ -17893,8 +17923,8 @@ extern int job_suspend2(slurm_msg_t *msg, suspend_msg_t *sus_ptr, uid_t uid,
 			goto reply;
 		}
 		job_ptr = find_sluid(sluid);
-		if ((rc = _check_access_job_ptr(job_ptr, "REQUEST_SUSPEND",
-						uid)) != SLURM_SUCCESS)
+		if ((rc = _check_access_job_ptr(job_ptr, "REQUEST_SUSPEND", uid,
+						false)) != SLURM_SUCCESS)
 			goto reply;
 		rc = _job_suspend(job_ptr, sus_ptr->op, indf_susp);
 		goto reply;
@@ -17917,8 +17947,8 @@ extern int job_suspend2(slurm_msg_t *msg, suspend_msg_t *sus_ptr, uid_t uid,
 		goto reply;
 	}
 
-	if ((rc = _check_access_job_ptr(job_ptr, "REQUEST_SUSPEND", uid)) !=
-	    SLURM_SUCCESS)
+	if ((rc = _check_access_job_ptr(job_ptr, "REQUEST_SUSPEND", uid,
+					false)) != SLURM_SUCCESS)
 		goto reply;
 
 	if (end_ptr[0] == '\0') {	/* Single job (or full job array) */
@@ -18351,8 +18381,16 @@ extern int job_requeue_external(uid_t uid, slurm_step_id_t *step_id,
 
 	/* find the job */
 	if ((job_ptr = find_job(step_id))) {
-		/* _job_requeue already handles het jobs */
-		rc = job_requeue_internal(uid, job_ptr, preempt, flags);
+		/*
+		 * slurmd sends a launch failure requeue with the het leader's
+		 * job_id but the component's sluid.
+		 */
+		if (job_ptr->het_job_id && !job_ptr->het_job_list &&
+		    (step_id->job_id == job_ptr->het_job_id))
+			job_ptr = find_job_record(job_ptr->het_job_id);
+
+		if (job_ptr)
+			rc = job_requeue_internal(uid, job_ptr, preempt, flags);
 	}
 
 	return rc;
