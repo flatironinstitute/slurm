@@ -1,6 +1,6 @@
 Name:		slurm
 Version:	26.05.6
-%define rel	fi1
+%define rel	fi2
 %if %{defined patch} && %{undefined extraver}
 %define extraver .patched
 %endif
